@@ -1,0 +1,30 @@
+# Host nginx http{} snippet. Replace hostname and certificate paths before use.
+# Run nginx on the same host as Docker's loopback API binding.
+limit_req_zone $binary_remote_addr zone=fraud_ingress:10m rate=20r/s;
+limit_conn_zone $binary_remote_addr zone=fraud_connections:10m;
+
+server {
+    listen 443 ssl;
+    server_name fraud.example.com;
+    ssl_certificate /etc/ssl/fraud/fullchain.pem;
+    ssl_certificate_key /etc/ssl/fraud/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 16k;
+    client_body_timeout 10s;
+    limit_req zone=fraud_ingress burst=40 nodelay;
+    limit_req_status 429;
+    limit_conn fraud_connections 20;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    # Transaction IDs appear in paths. Keep these out of default host access logs.
+    access_log off;
+
+    location /v1/transactions {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 15s;
+        proxy_send_timeout 15s;
+    }
+    # Keep operations, docs, health, and operator UIs on localhost or private VPN.
+    location / { return 404; }
+}

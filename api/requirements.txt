@@ -1,0 +1,5 @@
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
+psycopg2-binary==2.9.13
+confluent-kafka==2.16.2

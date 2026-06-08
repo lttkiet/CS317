@@ -1,0 +1,252 @@
+# Self-hosted, single-node deployment. Bindings are loopback-only.
+# TLS, identity, and request limits belong at the host's authenticated reverse proxy.
+x-database: &database
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: fraud_detection
+  POSTGRES_USER: fraud
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python scripts/configure.py first}
+x-service: &service
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 45s
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+services:
+  postgres:
+    <<: *service
+    image: postgres:16.14-alpine
+    environment: *database
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U fraud -d fraud_detection"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  kafka:
+    <<: *service
+    image: apache/kafka:3.9.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: CONTROLLER://0.0.0.0:29093,INTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_LOG_RETENTION_MS: "604800000"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: [CMD-SHELL, "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  init:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.init
+    environment:
+      <<: *database
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:?Run python scripts/configure.py first}
+      API_DB_PASSWORD: ${API_DB_PASSWORD:?Run python scripts/configure.py first}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?Run python scripts/configure.py first}
+      KAFKA_BOOTSTRAP: kafka:9092
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+
+  spark-master:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+      target: worker
+    command: /usr/local/lib/python3.11/site-packages/pyspark/bin/spark-class org.apache.spark.deploy.master.Master
+    environment:
+      SPARK_MASTER_HOST: spark-master
+    volumes:
+      - models:/models:ro
+    # The same Python 3.11 / Spark distribution is used in drivers and workers.
+  spark-worker:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+      target: worker
+    command: /usr/local/lib/python3.11/site-packages/pyspark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_DIR: /tmp/spark-work
+      PYSPARK_PYTHON: python3
+    depends_on:
+      spark-master: {condition: service_started}
+    volumes:
+      - models:/models
+
+  api:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    environment: &api-environment
+      DATABASE_URL: postgresql://fraud_api:${API_DB_PASSWORD}@postgres:5432/fraud_detection
+      API_KEY: ${API_KEY:?Run python scripts/configure.py first}
+      LABEL_API_KEY: ${LABEL_API_KEY:?Run python scripts/configure.py first}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      init: {condition: service_completed_successfully}
+    ports: ["127.0.0.1:8000:8000"]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  relay:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    command: [python, -m, api.relay]
+    environment:
+      <<: *api-environment
+      DATABASE_URL: postgresql://fraud_worker:${WORKER_DB_PASSWORD}@postgres:5432/fraud_detection
+    depends_on:
+      init: {condition: service_completed_successfully}
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+
+  streaming:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+      target: streaming
+    command: [--project_id, local, --kafka_bootstrap_servers, kafka:9092]
+    environment:
+      <<: *database
+      POSTGRES_USER: fraud_worker
+      POSTGRES_PASSWORD: ${WORKER_DB_PASSWORD}
+      SPARK_MASTER: spark://spark-master:7077
+      MODEL_ROOT: /models
+      STREAM_QUERY_NAME: ${STREAM_QUERY_NAME:-fraud-v1}
+      ALLOW_SYNTHETIC_MODEL: ${ALLOW_SYNTHETIC_MODEL:-false}
+      DATA_RATE: ${DATA_RATE:-light}
+    volumes:
+      - models:/models:ro
+      - checkpoints:/checkpoints
+    depends_on:
+      init: {condition: service_completed_successfully}
+      spark-worker: {condition: service_started}
+
+  training:
+    profiles: [jobs]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+      target: training
+    command: [--project_id, local, --model_path, /models]
+    environment:
+      <<: *database
+      POSTGRES_USER: fraud_worker
+      POSTGRES_PASSWORD: ${WORKER_DB_PASSWORD}
+      SPARK_MASTER: local[2]
+      DATA_RATE: ${DATA_RATE:-light}
+    volumes:
+      - models:/models
+      - ./data:/data:ro
+    depends_on:
+      init: {condition: service_completed_successfully}
+      spark-worker: {condition: service_started}
+
+  seed:
+    profiles: [demo]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+      target: seed
+    command: [--project_id, local, --model_path, /models]
+    volumes:
+      - models:/models
+    environment:
+      SPARK_MASTER: local[2]
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  simulator:
+    profiles: [demo]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+      target: simulator
+    command: []
+    environment:
+      <<: *database
+      PROJECT_ID: local
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      DATA_RATE: ${DATA_RATE:-light}
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  dashboard:
+    <<: *service
+    profiles: [ops]
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    environment:
+      <<: *database
+      PROJECT_ID: local
+      POSTGRES_USER: fraud_reader
+      POSTGRES_PASSWORD: ${DASHBOARD_DB_PASSWORD}
+      ENABLE_TESTER: "false"
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  grafana:
+    <<: *service
+    profiles: [ops]
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Run python scripts/configure.py first}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+volumes:
+  postgres-data:
+  kafka-data:
+  models:
+  checkpoints:
+  grafana-data:

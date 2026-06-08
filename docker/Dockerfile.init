@@ -1,0 +1,7 @@
+FROM python:3.11-slim
+WORKDIR /app
+RUN pip install --no-cache-dir kafka-python-ng==2.2.3 psycopg2-binary==2.9.13
+COPY docker/init.py docker/migrate.py /app/
+COPY docker/db/init/01_schema.sql /app/migrations/001_schema.sql
+COPY docker/db/migrations/ /app/migrations/
+ENTRYPOINT ["python", "/app/init.py"]
